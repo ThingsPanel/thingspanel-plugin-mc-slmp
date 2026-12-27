@@ -23,9 +23,10 @@ type readGroup struct {
 // Schema describes one PLC endpoint and any number of contiguous D or M reads.
 func Schema() map[string]any {
 	return map[string]any{
-		"type": "object", "title": "三菱 MC / SLMP 3E 二进制 TCP",
+		"type": "object", "title": "三菱 MC / SLMP 1E/3E/4E 二进制 TCP",
 		"required": []string{"host", "groups"},
 		"properties": map[string]any{
+			"frame":      map[string]any{"type": "string", "title": "二进制帧类型", "enum": []string{"1E", "3E", "4E"}, "default": "3E"},
 			"host":       map[string]any{"type": "string", "title": "PLC 主机名或 IP"},
 			"port":       map[string]any{"type": "integer", "title": "TCP 端口", "default": defaultPort},
 			"network":    map[string]any{"type": "integer", "title": "网络号", "default": 0},
@@ -61,7 +62,7 @@ func Discover(_ context.Context, cfg map[string]any) ([]Device, error) {
 }
 
 // Collect opens one TCP connection per endpoint and issues one MC batch read
-// (0401) per configured group. D values are uint16, M values are bool.
+// per configured group (1E 00/01 or 3E/4E 0401). D values are uint16, M values are bool.
 func Collect(ctx context.Context, cfg map[string]any) (map[string]map[string]any, error) {
 	groups, err := parseGroups(cfg)
 	if err != nil {
@@ -78,11 +79,12 @@ func Collect(ctx context.Context, cfg map[string]any) (map[string]map[string]any
 	}
 	defer conn.Close()
 	out := make(map[string]map[string]any, len(groups))
-	for _, g := range groups {
+	kind, _ := frameType(cfg) // already validated by parseGroups
+	for i, g := range groups {
 		if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 			return nil, err
 		}
-		values, err := readGroupValues(conn, route, g)
+		values, err := readGroupValues(conn, route, g, kind, uint16(i+1))
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", g.id, err)
 		}
@@ -91,7 +93,31 @@ func Collect(ctx context.Context, cfg map[string]any) (map[string]map[string]any
 	return out, nil
 }
 
+func frameType(cfg map[string]any) (string, error) {
+	if v, exists := cfg["frame"]; exists {
+		if s, ok := v.(string); ok {
+			switch strings.ToUpper(strings.TrimSpace(s)) {
+			case "", "3E":
+				return "3E", nil
+			case "1E":
+				return "1E", nil
+			case "4E":
+				return "4E", nil
+			}
+		}
+		return "", fmt.Errorf("frame must be 1E, 3E or 4E")
+	}
+	return "3E", nil
+}
+
 func parseGroups(cfg map[string]any) ([]readGroup, error) {
+	kind, err := frameType(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if kind == "1E" && (intOr(cfg["network"], 0) != 0 || intOr(cfg["io"], 1023) != 1023 || intOr(cfg["station"], 0) != 0) {
+		return nil, fmt.Errorf("1E only supports PC routing; network/io/station must be defaults")
+	}
 	raw, ok := cfg["groups"].([]any)
 	if !ok || len(raw) == 0 {
 		return nil, fmt.Errorf("groups must be a non-empty array")
@@ -111,6 +137,9 @@ func parseGroups(cfg map[string]any) ([]readGroup, error) {
 		count, okC := integer(m["count"])
 		if name == "" || (device != "D" && device != "M") || !okA || !okC || address < 0 || address > 0xffffff || count < 1 || count > 960 {
 			return nil, fmt.Errorf("groups[%d] requires name, D/M device, address 0..16777215 and count 1..960", i)
+		}
+		if kind == "1E" && ((device == "D" && count > 64) || (device == "M" && count > 256)) {
+			return nil, fmt.Errorf("groups[%d]: 1E supports at most 64 D words or 256 M bits per group", i)
 		}
 		if address+count-1 > 0xffffff {
 			return nil, fmt.Errorf("groups[%d] address range overflows", i)
@@ -151,8 +180,12 @@ func endpoint(cfg map[string]any) (string, time.Duration, [5]byte, error) {
 	return net.JoinHostPort(host, strconv.Itoa(port)), time.Duration(timeoutMS) * time.Millisecond, route, nil
 }
 
-func readGroupValues(conn net.Conn, route [5]byte, g readGroup) (map[string]any, error) {
-	// 3E binary request: 50 00 + route + reserved + length + timer + 0401 + subcommand + head + code + points.
+func readGroupValues(conn net.Conn, route [5]byte, g readGroup, kind string, serial uint16) (map[string]any, error) {
+	if kind == "1E" {
+		return read1E(conn, route[1], g)
+	}
+	// 3E and 4E binary requests share route, length and command fields.
+	// 4E adds a little-endian serial number and two zero reserved bytes.
 	payload := make([]byte, 12)
 	binary.LittleEndian.PutUint16(payload[0:2], 0x0010) // monitoring timer, 1.0 s
 	binary.LittleEndian.PutUint16(payload[2:4], 0x0401)
@@ -168,23 +201,35 @@ func readGroupValues(conn net.Conn, route [5]byte, g readGroup) (map[string]any,
 		payload[9] = 0x90
 	}
 	binary.LittleEndian.PutUint16(payload[10:12], g.count)
-	frame := make([]byte, 9+len(payload))
-	frame[0], frame[1] = 0x50, 0x00
-	copy(frame[2:7], route[:])
-	binary.LittleEndian.PutUint16(frame[7:9], uint16(len(payload)))
-	copy(frame[9:], payload)
+	headerSize, routeOffset := 9, 2
+	requestCode, responseCode := byte(0x50), byte(0xD0)
+	if kind == "4E" {
+		headerSize, routeOffset = 13, 6
+		requestCode, responseCode = 0x54, 0xD4
+	}
+	frame := make([]byte, headerSize+len(payload))
+	frame[0] = requestCode
+	if kind == "4E" {
+		binary.LittleEndian.PutUint16(frame[2:4], serial)
+	}
+	copy(frame[routeOffset:routeOffset+5], route[:])
+	binary.LittleEndian.PutUint16(frame[headerSize-2:], uint16(len(payload)))
+	copy(frame[headerSize:], payload)
 	if err := writeFull(conn, frame); err != nil {
 		return nil, fmt.Errorf("send request: %w", err)
 	}
-	header := make([]byte, 9)
+	header := make([]byte, headerSize)
 	if _, err := readFull(conn, header); err != nil {
 		return nil, fmt.Errorf("read response header: %w", err)
 	}
-	if header[0] != 0xD0 || header[1] != 0x00 {
+	if header[0] != responseCode || header[1] != 0x00 {
 		return nil, fmt.Errorf("unexpected response subheader %x", header[:2])
 	}
-	length := int(binary.LittleEndian.Uint16(header[7:9]))
-	if length < 2 || length > 2+int(g.count)*2 {
+	if kind == "4E" && (binary.LittleEndian.Uint16(header[2:4]) != serial || header[4] != 0 || header[5] != 0) {
+		return nil, fmt.Errorf("invalid 4E response serial/reserved bytes")
+	}
+	length := int(binary.LittleEndian.Uint16(header[headerSize-2:]))
+	if length < 2 || length > 2+max(9, int(g.count)*2) {
 		return nil, fmt.Errorf("invalid response length %d", length)
 	}
 	body := make([]byte, length)
@@ -195,22 +240,63 @@ func readGroupValues(conn net.Conn, route [5]byte, g readGroup) (map[string]any,
 	if code != 0 {
 		return nil, fmt.Errorf("PLC end code 0x%04X", code)
 	}
-	if g.device == "D" && len(body) != 2+2*int(g.count) {
-		return nil, fmt.Errorf("D response has %d data bytes, want %d", len(body)-2, 2*int(g.count))
+	return decodeData(g, body[2:])
+}
+
+// A-compatible 1E uses a one-byte command and result code, no length field.
+func read1E(conn net.Conn, pc byte, g readGroup) (map[string]any, error) {
+	request := make([]byte, 12)
+	request[0], request[1] = 0x01, pc
+	if g.device == "M" {
+		request[0] = 0x00
 	}
-	if g.device == "M" && len(body) != 2+(int(g.count)+1)/2 {
-		return nil, fmt.Errorf("M response has %d data bytes, want %d", len(body)-2, (int(g.count)+1)/2)
+	binary.LittleEndian.PutUint16(request[2:4], 0x0010)
+	binary.LittleEndian.PutUint32(request[4:8], g.address)
+	request[8], request[9] = 0x20, g.device[0]
+	request[10] = byte(g.count) // 256 points is encoded as zero
+	if err := writeFull(conn, request); err != nil {
+		return nil, err
+	}
+	header := make([]byte, 2)
+	if _, err := readFull(conn, header); err != nil {
+		return nil, err
+	}
+	if header[0] != request[0]+0x80 {
+		return nil, fmt.Errorf("unexpected 1E response subheader 0x%02X", header[0])
+	}
+	if header[1] != 0 {
+		return nil, fmt.Errorf("PLC 1E end code 0x%02X", header[1])
+	}
+	size := int(g.count) * 2
+	if g.device == "M" {
+		size = (int(g.count) + 1) / 2
+	}
+	data := make([]byte, size)
+	if _, err := readFull(conn, data); err != nil {
+		return nil, err
+	}
+	return decodeData(g, data)
+}
+
+func decodeData(g readGroup, data []byte) (map[string]any, error) {
+	size := int(g.count) * 2
+	if g.device == "M" {
+		size = (int(g.count) + 1) / 2
+	}
+	if len(data) != size {
+		return nil, fmt.Errorf("%s response has %d data bytes, want %d", g.device, len(data), size)
 	}
 	values := make(map[string]any, g.count)
 	for i := 0; i < int(g.count); i++ {
 		key := fmt.Sprintf("%s%d", g.device, uint64(g.address)+uint64(i))
 		if g.device == "D" {
-			values[key] = binary.LittleEndian.Uint16(body[2+i*2:])
+			values[key] = binary.LittleEndian.Uint16(data[i*2:])
 		} else {
-			packed := body[2+i/2]
-			bit := packed & 0x0f
+			packed := data[i/2]
+			// First point occupies the high nibble, second the low nibble.
+			bit := packed >> 4
 			if i%2 == 1 {
-				bit = packed >> 4
+				bit = packed & 0x0f
 			}
 			if bit > 1 {
 				return nil, fmt.Errorf("invalid bit nibble 0x%X at %s", bit, key)

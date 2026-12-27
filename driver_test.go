@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -38,7 +39,7 @@ func TestDiscoverAndCollectOverReal3EBinaryFrames(t *testing.T) {
 			if i == 0 {
 				data = []byte{0x34, 0x12, 0xCD, 0xAB}
 			} else {
-				data = []byte{0x01, 0x10}
+				data = []byte{0x10, 0x00}
 			} // M4=ON,M5=OFF,M6=OFF
 			resp := make([]byte, 11+len(data))
 			resp[0], resp[1] = 0xD0, 0x00
@@ -119,5 +120,114 @@ func TestRejectsInvalidReadPlansAndPLCError(t *testing.T) {
 	cfg := map[string]any{"host": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port, "groups": []any{map[string]any{"name": "bad", "device": "D", "address": 0, "count": 1}}}
 	if _, err := Collect(context.Background(), cfg); err == nil {
 		t.Fatal("expected PLC end-code error")
+	}
+}
+
+func Test1EAnd4EWireFixtures(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		req  [][]byte
+		resp [][]byte
+	}{
+		{"1E", [][]byte{
+			{1, 255, 16, 0, 10, 0, 0, 0, 0x20, 0x44, 2, 0},
+			{0, 255, 16, 0, 4, 0, 0, 0, 0x20, 0x4d, 3, 0},
+		}, [][]byte{{0x81, 0, 0x34, 0x12, 0xcd, 0xab}, {0x80, 0, 0x10, 0x10}}},
+		{"4E", [][]byte{
+			{0x54, 0, 1, 0, 0, 0, 0, 255, 255, 3, 0, 12, 0, 16, 0, 1, 4, 0, 0, 10, 0, 0, 0xa8, 2, 0},
+			{0x54, 0, 2, 0, 0, 0, 0, 255, 255, 3, 0, 12, 0, 16, 0, 1, 4, 1, 0, 4, 0, 0, 0x90, 3, 0},
+		}, [][]byte{
+			{0xd4, 0, 1, 0, 0, 0, 0, 255, 255, 3, 0, 6, 0, 0, 0, 0x34, 0x12, 0xcd, 0xab},
+			{0xd4, 0, 2, 0, 0, 0, 0, 255, 255, 3, 0, 4, 0, 0, 0, 0x10, 0x10},
+		}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			errs := make(chan error, 1)
+			go func() {
+				c, e := l.Accept()
+				if e != nil {
+					errs <- e
+					return
+				}
+				defer c.Close()
+				for i, want := range tc.req {
+					got := make([]byte, len(want))
+					if _, e = io.ReadFull(c, got); e != nil {
+						errs <- e
+						return
+					}
+					if !reflect.DeepEqual(got, want) {
+						errs <- fmt.Errorf("wire request %x want %x", got, want)
+						return
+					}
+					// Deliberately split response to exercise TCP fragmentation.
+					for _, b := range tc.resp[i] {
+						if _, e = c.Write([]byte{b}); e != nil {
+							errs <- e
+							return
+						}
+					}
+				}
+				errs <- nil
+			}()
+			cfg := map[string]any{"frame": tc.kind, "host": "127.0.0.1", "port": l.Addr().(*net.TCPAddr).Port, "groups": []any{
+				map[string]any{"name": "status", "device": "D", "address": 10, "count": 2},
+				map[string]any{"name": "flags", "device": "M", "address": 4, "count": 3},
+			}}
+			got, err := Collect(context.Background(), cfg)
+			if e := <-errs; e != nil {
+				t.Fatal(e)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]map[string]any{"d_status_10_2": {"D10": uint16(0x1234), "D11": uint16(0xabcd)}, "m_flags_4_3": {"M4": true, "M5": false, "M6": true}}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %#v want %#v", got, want)
+			}
+		})
+	}
+}
+
+func TestFrameSpecificValidationAndErrors(t *testing.T) {
+	cfg := map[string]any{"frame": "1E", "groups": []any{map[string]any{"name": "D", "device": "D", "address": 0, "count": 65}}}
+	if _, err := Discover(context.Background(), cfg); err == nil {
+		t.Fatal("1E D65 accepted")
+	}
+	cfg["frame"] = "unknown"
+	if _, err := Discover(context.Background(), cfg); err == nil {
+		t.Fatal("unknown frame accepted")
+	}
+	for _, tc := range []struct {
+		kind     string
+		response []byte
+	}{
+		{"1E", []byte{0x81, 0x5b}},
+		{"4E", []byte{0xd4, 0, 2, 0, 0, 0, 0, 255, 255, 3, 0, 2, 0, 0, 0}},       // mismatched serial
+		{"4E", []byte{0xd4, 0, 1, 0, 1, 0, 0, 255, 255, 3, 0, 2, 0, 0, 0}},       // reserved mismatch
+		{"4E", []byte{0xd4, 0, 1, 0, 0, 0, 0, 255, 255, 3, 0, 2, 0, 0x51, 0xc0}}, // PLC error
+	} {
+		t.Run(tc.kind+fmt.Sprintf("%x", tc.response), func(t *testing.T) {
+			c, s := net.Pipe()
+			defer c.Close()
+			go func() {
+				defer s.Close()
+				n := 12
+				if tc.kind == "4E" {
+					n = 25
+				}
+				_, _ = io.ReadFull(s, make([]byte, n))
+				_, _ = s.Write(tc.response)
+			}()
+			_, err := readGroupValues(c, [5]byte{0, 255, 255, 3, 0}, readGroup{device: "D", count: 1}, tc.kind, 1)
+			if err == nil {
+				t.Fatal("invalid response accepted")
+			}
+		})
 	}
 }

@@ -55,7 +55,7 @@ def serve(conn):
                 packed = bytearray((count + 1) // 2)
                 for n in range(count):
                     if value_m(address + n):
-                        packed[n // 2] |= 1 << (4 * (n % 2))
+                        packed[n // 2] |= 1 << (4 * (1 - n % 2))
                 response_data = bytes(packed)
             body = struct.pack("<H", end_code) + response_data
             response = b"\xD0\x00" + header[2:7] + struct.pack("<H", len(body)) + body
