@@ -1,5 +1,6 @@
 {
   "source_id": "factory-line-1-plc-a",
+  "frame": "3E",
   "host": "192.0.2.10",
   "port": 5000,
   "network": 0,
